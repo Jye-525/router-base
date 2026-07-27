@@ -86,11 +86,17 @@ fn build_prefill_request_builder(
     url: &str,
     request_id: &str,
     dp_rank: Option<usize>,
+    client_request_id: Option<&str>, // Add the new parameter here
 ) -> reqwest::RequestBuilder {
     let builder = http_client
         .post(url)
         .header("Content-Type", "application/json")
         .header("X-Request-Id", request_id);
+    
+    if let Some(crid) = client_request_id {
+        builder = builder.header("X-Client-Request-Id", crid);
+    }
+
     dp_utils::add_dp_rank_header(builder, dp_rank)
 }
 
@@ -351,6 +357,20 @@ impl VllmPDRouter {
             "___prefill_addr_{}___decode_addr_{}_{}",
             prefill_addr, decode_addr, uuid
         )
+    }
+
+    /// Pull the client-supplied X-Request-Id off the incoming request so we
+    /// can forward it to engines as X-Client-Request-Id. We can't reuse the
+    /// header name because we overwrite X-Request-Id with the synthetic
+    /// ___prefill_addr_…_<hex32> id (which is load-bearing for KV routing).
+    /// vLLM's HTTP layer logs the forwarded value as a CLIENT_REQ_LOG line
+    /// keyed on the same engine request_id, letting analyzers map a
+    /// hex32 back to the user-supplied tag (e.g. "warm-…" vs "bench-…").
+    fn extract_client_request_id(headers: Option<&HeaderMap>) -> Option<String> {
+        headers
+            .and_then(|h| h.get("x-request-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
     }
 
     /// Get ZMQ address for a worker URL using service discovery
@@ -715,6 +735,12 @@ impl VllmPDRouter {
             for (name, value) in decode_headers.iter() {
                 response_builder = response_builder.header(name, value);
             }
+            
+            // Echo the router-generated id so the bench can join client
+            // records to engine REQ_TIMING_LOG/KV_XFER_LOG by hex32.
+            response_builder =
+                response_builder.header("X-Engine-Request-Id", &request_id);
+
             let body = axum::body::Body::from_stream(decode_response.bytes_stream());
             return response_builder.body(body).map_err(|e| {
                 format!(
@@ -759,6 +785,7 @@ impl VllmPDRouter {
         );
 
         let request_id = Self::generate_vllm_request_id(prefill_zmq, decode_zmq);
+        let client_request_id = Self::extract_client_request_id(headers);
         debug!(
             "Generated vLLM request ID for P2P coordination: {}",
             request_id
@@ -825,6 +852,7 @@ impl VllmPDRouter {
                     &prefill_request_url,
                     &request_id,
                     prefill_dp_rank,
+                    client_request_id.as_deref()
                 )
                 .body(prefill_request_str.clone()),
                 headers,
@@ -925,6 +953,10 @@ impl VllmPDRouter {
             .header("Content-Type", "application/json")
             .header("X-Request-Id", &request_id); // Same P2P coordination metadata in header
 
+        if let Some(ref crid) = client_request_id {
+            decode_request_builder =
+                decode_request_builder.header("X-Client-Request-Id", crid);
+        }
         // Add X-data-parallel-rank header using shared utilities
         decode_request_builder =
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
@@ -957,6 +989,7 @@ impl VllmPDRouter {
                         &prefill_request_url,
                         &request_id,
                         prefill_dp_rank,
+                        client_request_id.as_deref(),
                     )
                     .body(prefill_request_str),
                     headers,
@@ -1139,6 +1172,7 @@ impl VllmPDRouter {
             self.get_zmq_address(prefill_worker.base_url(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.base_url(), ServiceType::Decode);
         let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+        let client_request_id = Self::extract_client_request_id(headers);
 
         debug!("Generated vLLM request ID: {}", request_id);
         debug!("🔍 vLLM Proxy Comparison:");
@@ -1204,6 +1238,11 @@ impl VllmPDRouter {
                 ),
             )
             .header("X-Request-Id", &request_id);
+
+        if let Some(ref crid) = client_request_id {
+            prefill_request_builder =
+                prefill_request_builder.header("X-Client-Request-Id", crid);
+        }
 
         // Add X-data-parallel-rank header using shared utilities
         prefill_request_builder =
@@ -1386,6 +1425,11 @@ impl VllmPDRouter {
             )
             .header("X-Request-Id", &request_id);
 
+        if let Some(ref crid) = client_request_id {
+            decode_request_builder =
+                decode_request_builder.header("X-Client-Request-Id", crid);
+        }
+
         // Add X-data-parallel-rank header using shared utilities
         decode_request_builder =
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
@@ -1495,6 +1539,8 @@ impl VllmPDRouter {
                 }
             }
 
+            response_builder = response_builder.header("X-Engine-Request-Id", &request_id);
+
             response_builder.body(Body::from(merged_body)).map_err(|e| {
                 PDRouterError::NetworkError {
                     message: format!("Failed to build response from {}: {}", decode_url, e),
@@ -1513,6 +1559,10 @@ impl VllmPDRouter {
                     response_builder = response_builder.header(key, value);
                 }
             }
+
+            // Echo the router-generated id so the bench can join client
+            // records to engine REQ_TIMING_LOG/KV_XFER_LOG by hex32.
+            response_builder = response_builder.header("X-Engine-Request-Id", &request_id);
 
             let body = Body::from_stream(decode_response.bytes_stream());
             response_builder
