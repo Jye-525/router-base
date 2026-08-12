@@ -88,11 +88,11 @@ fn build_prefill_request_builder(
     dp_rank: Option<usize>,
     client_request_id: Option<&str>, // Add the new parameter here
 ) -> reqwest::RequestBuilder {
-    let builder = http_client
+    let mut builder = http_client
         .post(url)
         .header("Content-Type", "application/json")
         .header("X-Request-Id", request_id);
-    
+
     if let Some(crid) = client_request_id {
         builder = builder.header("X-Client-Request-Id", crid);
     }
@@ -197,6 +197,7 @@ impl VllmPDRouter {
                 MORIIO_TRANSFER_PREFIX,
                 Uuid::new_v4().simple()
             )),
+            KvConnector::PdQuant => None,
             KvConnector::Nixl => None,
         }
     }
@@ -245,6 +246,17 @@ impl VllmPDRouter {
                 }
             }
             KvConnector::Nixl => Ok(json!({
+                "do_remote_decode": true,
+                "do_remote_prefill": false,
+                "remote_engine_id": serde_json::Value::Null,
+                "remote_block_ids": serde_json::Value::Null,
+                "remote_host": serde_json::Value::Null,
+                "remote_port": serde_json::Value::Null
+            })),
+            // PdQuant uses request-id correlation rather than connector-returned
+            // bootstrap metadata. Keep this envelope independent from NIXL so
+            // future changes to either connector cannot alter the other.
+            KvConnector::PdQuant => Ok(json!({
                 "do_remote_decode": true,
                 "do_remote_prefill": false,
                 "remote_engine_id": serde_json::Value::Null,
@@ -310,6 +322,9 @@ impl VllmPDRouter {
                 }
             }
             KvConnector::Nixl => Some(prefill_response_json?.get("kv_transfer_params")?.clone()),
+            // Current PdQuant consumers are coordinated by X-Request-Id and
+            // intentionally receive null transfer params.
+            KvConnector::PdQuant => Some(Value::Null),
         }
     }
 
@@ -371,6 +386,77 @@ impl VllmPDRouter {
             .and_then(|h| h.get("x-request-id"))
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string())
+    }
+
+    fn pdquant_timing_enabled() -> bool {
+        std::env::var("PDQUANT_ENABLE_TIMING")
+            .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    }
+
+    fn router_client_request_id(request_id: &str) -> String {
+        request_id
+            .rsplit('_')
+            .next()
+            .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .unwrap_or(request_id)
+            .to_string()
+    }
+
+    fn build_router_timing_record(
+        request_id: &str,
+        user_request_id: Option<&str>,
+        router_path: &str,
+        prefill_http_parse_ms: f64,
+        handoff_prepare_ms: f64,
+        decode_to_headers_ms: f64,
+        router_to_decode_headers_ms: f64,
+        router_response_ready_ms: f64,
+    ) -> Value {
+        json!({
+            "schema_version": 1,
+            "record_type": "router_phases",
+            "request_id": request_id,
+            "client_request_id": Self::router_client_request_id(request_id),
+            "user_request_id": user_request_id,
+            "role": "router",
+            "codec": "router",
+            "batch_id": Value::Null,
+            "batch_size": Value::Null,
+            "measurement_scope": "request_wall",
+            "router_path": router_path,
+            "prefill_http_parse_ms": prefill_http_parse_ms.max(0.0),
+            "handoff_prepare_ms": handoff_prepare_ms.max(0.0),
+            "decode_to_headers_ms": decode_to_headers_ms.max(0.0),
+            "router_to_decode_headers_ms": router_to_decode_headers_ms.max(0.0),
+            "router_response_ready_ms": router_response_ready_ms.max(0.0),
+        })
+    }
+
+    fn emit_router_timing(
+        request_id: &str,
+        user_request_id: Option<&str>,
+        router_path: &str,
+        prefill_http_parse_ms: f64,
+        handoff_prepare_ms: f64,
+        decode_to_headers_ms: f64,
+        router_to_decode_headers_ms: f64,
+        router_response_ready_ms: f64,
+    ) {
+        if !Self::pdquant_timing_enabled() {
+            return;
+        }
+        let record = Self::build_router_timing_record(
+            request_id,
+            user_request_id,
+            router_path,
+            prefill_http_parse_ms,
+            handoff_prepare_ms,
+            decode_to_headers_ms,
+            router_to_decode_headers_ms,
+            router_response_ready_ms,
+        );
+        info!("PD_ROUTER_TIMING_LOG {}", record);
     }
 
     /// Get ZMQ address for a worker URL using service discovery
@@ -658,6 +744,7 @@ impl VllmPDRouter {
     #[allow(clippy::too_many_arguments)]
     async fn handle_decode_response(
         &self,
+        request_id: &str,
         decode_response: reqwest::Response,
         prefill_response_json: Option<&Value>,
         path: &str,
@@ -735,11 +822,10 @@ impl VllmPDRouter {
             for (name, value) in decode_headers.iter() {
                 response_builder = response_builder.header(name, value);
             }
-            
+
             // Echo the router-generated id so the bench can join client
             // records to engine REQ_TIMING_LOG/KV_XFER_LOG by hex32.
-            response_builder =
-                response_builder.header("X-Engine-Request-Id", &request_id);
+            response_builder = response_builder.header("X-Engine-Request-Id", request_id);
 
             let body = axum::body::Body::from_stream(decode_response.bytes_stream());
             return response_builder.body(body).map_err(|e| {
@@ -760,9 +846,191 @@ impl VllmPDRouter {
         for (name, value) in decode_headers.iter() {
             response_builder = response_builder.header(name, value);
         }
+
+        response_builder = response_builder.header("X-Engine-Request-Id", request_id);
+
         response_builder
             .body(axum::body::Body::from(body))
             .map_err(|e| format!("Failed to build response: {}", e))
+    }
+
+    /// PdQuant has its own dispatch path so changing its push protocol cannot
+    /// alter the default NIXL/P2P-NCCL routing behavior.
+    #[allow(clippy::too_many_arguments)]
+    async fn process_pdquant_concurrent_request(
+        &self,
+        request_json: Value,
+        prefill_http: &str,
+        prefill_zmq: &str,
+        decode_http: &str,
+        decode_zmq: &str,
+        prefill_dp_rank: Option<usize>,
+        decode_dp_rank: Option<usize>,
+        path: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Result<Response, String> {
+        debug_assert!(matches!(self.kv_connector, KvConnector::PdQuant));
+        let start_time = Instant::now();
+        let request_id = Self::generate_vllm_request_id(prefill_zmq, decode_zmq);
+        let client_request_id = Self::extract_client_request_id(headers);
+        let (prefill_base_http, inferred_prefill_rank) =
+            extract_base_http_and_dp_rank(prefill_http, self.intra_node_data_parallel_size);
+        let (decode_base_http, inferred_decode_rank) =
+            extract_base_http_and_dp_rank(decode_http, self.intra_node_data_parallel_size);
+        let prefill_dp_rank = prefill_dp_rank.or(inferred_prefill_rank);
+        let decode_dp_rank = decode_dp_rank.or(inferred_decode_rank);
+        let prefill_url = format!("http://{}{}", prefill_base_http, path);
+        let decode_url = format!("http://{}{}", decode_base_http, path);
+
+        let mut prefill_request = Self::prepare_prefill_request(request_json.clone(), path);
+        prefill_request["kv_transfer_params"] = self
+            .build_prefill_kv_transfer_params(None)
+            .map_err(|reason| format!("invalid PdQuant prefill metadata: {}", reason))?;
+        let mut decode_request = request_json.clone();
+        decode_request["kv_transfer_params"] = Value::Null;
+        let is_streaming = request_json
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let needs_logprobs = request_json.get("logprobs").is_some()
+            || request_json
+                .get("echo")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let prefill_body = serde_json::to_string(&prefill_request)
+            .map_err(|e| format!("Failed to serialize PdQuant prefill request: {}", e))?;
+        let decode_body = serde_json::to_string(&decode_request)
+            .map_err(|e| format!("Failed to serialize PdQuant decode request: {}", e))?;
+
+        self.start_profiling(&format!("http://{}", prefill_base_http))
+            .await;
+        self.start_profiling(&format!("http://{}", decode_base_http))
+            .await;
+
+        let prefill_builder = build_prefill_request_builder(
+            &self.http_client,
+            &prefill_url,
+            &request_id,
+            prefill_dp_rank,
+            client_request_id.as_deref(),
+        );
+        let mut decode_builder = self
+            .http_client
+            .post(&decode_url)
+            .header("Content-Type", "application/json")
+            .header("X-Request-Id", &request_id);
+        if let Some(ref client_id) = client_request_id {
+            decode_builder = decode_builder.header("X-Client-Request-Id", client_id);
+        }
+        decode_builder = dp_utils::add_dp_rank_header(decode_builder, decode_dp_rank);
+
+        let concurrent_dispatch_started_at = Instant::now();
+        let prefill_fut = async {
+            let response = otel_http::send_client_request(
+                prefill_builder.body(prefill_body),
+                headers,
+                ClientRequestOptions {
+                    method: "POST",
+                    url: &prefill_url,
+                    route: Some(path),
+                    request_phase: Some("prefill"),
+                },
+            )
+            .await
+            .map_err(|e| format!("PdQuant prefill request failed: {}", error_chain(&e)))?;
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| format!("Failed to read PdQuant prefill response: {}", e))?;
+            if !status.is_success() {
+                return Err(format!(
+                    "PdQuant prefill returned {}: {}",
+                    status,
+                    String::from_utf8_lossy(&bytes)
+                ));
+            }
+            Ok::<(Option<Value>, Instant), String>((
+                serde_json::from_slice(&bytes).ok(),
+                Instant::now(),
+            ))
+        };
+        let decode_fut = async {
+            let result = otel_http::send_client_request(
+                decode_builder.body(decode_body),
+                headers,
+                ClientRequestOptions {
+                    method: "POST",
+                    url: &decode_url,
+                    route: Some(path),
+                    request_phase: Some("decode"),
+                },
+            )
+            .await;
+            (result, Instant::now())
+        };
+
+        let (prefill_result, (decode_result, decode_headers_at)) =
+            tokio::join!(prefill_fut, decode_fut);
+        self.stop_profiling(&format!("http://{}", prefill_base_http))
+            .await;
+        let (prefill_json, prefill_completed_at) = match prefill_result {
+            Ok(result) => result,
+            Err(error) => {
+                self.stop_profiling(&format!("http://{}", decode_base_http))
+                    .await;
+                RouterMetrics::record_pd_prefill_error(prefill_http);
+                return Err(error);
+            }
+        };
+        let decode_response = match decode_result {
+            Ok(response) => response,
+            Err(error) => {
+                self.stop_profiling(&format!("http://{}", decode_base_http))
+                    .await;
+                RouterMetrics::record_pd_decode_error(decode_http);
+                return Err(format!(
+                    "PdQuant decode request failed: {}",
+                    error_chain(&error)
+                ));
+            }
+        };
+
+        let prefill_http_parse_ms = prefill_completed_at
+            .duration_since(concurrent_dispatch_started_at)
+            .as_secs_f64()
+            * 1e3;
+        let decode_to_headers_ms = decode_headers_at
+            .duration_since(concurrent_dispatch_started_at)
+            .as_secs_f64()
+            * 1e3;
+        let router_to_decode_headers_ms =
+            decode_headers_at.duration_since(start_time).as_secs_f64() * 1e3;
+        let response = self
+            .handle_decode_response(
+                &request_id,
+                decode_response,
+                prefill_json.as_ref(),
+                path,
+                prefill_http,
+                decode_http,
+                &decode_base_http,
+                start_time,
+                is_streaming,
+                needs_logprobs,
+            )
+            .await;
+        Self::emit_router_timing(
+            &request_id,
+            client_request_id.as_deref(),
+            "pdquant_concurrent",
+            prefill_http_parse_ms,
+            0.0,
+            decode_to_headers_ms,
+            router_to_decode_headers_ms,
+            start_time.elapsed().as_secs_f64() * 1e3,
+        );
+        response
     }
 
     /// Two-stage request processing for vLLM disaggregated mode using discovered endpoints
@@ -777,8 +1045,25 @@ impl VllmPDRouter {
         let (prefill_http, prefill_zmq) = prefill_instance;
         let (decode_http, decode_zmq) = decode_instance;
 
+        if matches!(self.kv_connector, KvConnector::PdQuant) {
+            return self
+                .process_pdquant_concurrent_request(
+                    request_json,
+                    prefill_http,
+                    prefill_zmq,
+                    decode_http,
+                    decode_zmq,
+                    None,
+                    None,
+                    path,
+                    headers,
+                )
+                .await;
+        }
+
         debug!("ENTERED process_vllm_two_stage_request_discovered method");
         let start_time = Instant::now();
+        let pdquant_timing_enabled = Self::pdquant_timing_enabled();
         debug!(
             "Prefill: HTTP={}, ZMQ={}, Decode: HTTP={}, ZMQ={}, Path: {}",
             prefill_http, prefill_zmq, decode_http, decode_zmq, path
@@ -836,6 +1121,8 @@ impl VllmPDRouter {
         // Stage 1: dispatch prefill.
         // Sequential mode: send now and await — decode kv_transfer_params come from the prefill response.
         // Concurrent mode: skip; prefill is sent concurrently with decode in Stage 2 via tokio::join!.
+        let mut prefill_http_parse_ms: Option<f64> = None;
+        let mut handoff_started_at: Option<Instant> = None;
         let prefill_response_json: Option<Value> = if is_concurrent_dispatch {
             None
         } else {
@@ -846,13 +1133,14 @@ impl VllmPDRouter {
             self.start_profiling(&format!("http://{}", prefill_base_http))
                 .await;
 
+            let prefill_http_start = pdquant_timing_enabled.then(Instant::now);
             let prefill_response = match otel_http::send_client_request(
                 build_prefill_request_builder(
                     &self.http_client,
                     &prefill_request_url,
                     &request_id,
                     prefill_dp_rank,
-                    client_request_id.as_deref()
+                    client_request_id.as_deref(),
                 )
                 .body(prefill_request_str.clone()),
                 headers,
@@ -907,6 +1195,16 @@ impl VllmPDRouter {
 
             let prefill_json: Value = serde_json::from_str(&prefill_response_text)
                 .map_err(|e| format!("Failed to parse prefill response as JSON: {}", e))?;
+            if let Some(prefill_http_start) = prefill_http_start {
+                let prefill_complete_at = Instant::now();
+                prefill_http_parse_ms = Some(
+                    prefill_complete_at
+                        .duration_since(prefill_http_start)
+                        .as_secs_f64()
+                        * 1e3,
+                );
+                handoff_started_at = Some(prefill_complete_at);
+            }
 
             // Stop profiling on prefill server once we have its response.
             self.stop_profiling(&format!("http://{}", prefill_base_http))
@@ -954,8 +1252,7 @@ impl VllmPDRouter {
             .header("X-Request-Id", &request_id); // Same P2P coordination metadata in header
 
         if let Some(ref crid) = client_request_id {
-            decode_request_builder =
-                decode_request_builder.header("X-Client-Request-Id", crid);
+            decode_request_builder = decode_request_builder.header("X-Client-Request-Id", crid);
         }
         // Add X-data-parallel-rank header using shared utilities
         decode_request_builder =
@@ -982,12 +1279,13 @@ impl VllmPDRouter {
             let enable_profiling = self.enable_profiling;
             let profiling_tasks = &self.profiling_tasks;
             let pd_router = &self.pd_router;
+            let prefill_request_id = request_id.as_str();
             let prefill_fut = async move {
                 let result = otel_http::send_client_request(
                     build_prefill_request_builder(
                         http_client,
                         &prefill_request_url,
-                        &request_id,
+                        prefill_request_id,
                         prefill_dp_rank,
                         client_request_id.as_deref(),
                     )
@@ -1089,6 +1387,7 @@ impl VllmPDRouter {
             };
             return self
                 .handle_decode_response(
+                    &request_id,
                     decode_response,
                     concurrent_prefill_response_json.as_ref(),
                     path,
@@ -1102,6 +1401,14 @@ impl VllmPDRouter {
                 .await;
         }
 
+        let decode_dispatch_start = pdquant_timing_enabled.then(Instant::now);
+        let handoff_prepare_ms = handoff_started_at
+            .as_ref()
+            .zip(decode_dispatch_start.as_ref())
+            .map(|(started, decode_start)| {
+                decode_start.duration_since(started.clone()).as_secs_f64() * 1e3
+            })
+            .unwrap_or(0.0);
         let decode_response = match otel_http::send_client_request(
             decode_request_builder.body(decode_request_str),
             headers,
@@ -1128,8 +1435,25 @@ impl VllmPDRouter {
                 ));
             }
         };
+        if let Some(decode_dispatch_start) = decode_dispatch_start {
+            let decode_headers_at = Instant::now();
+            Self::emit_router_timing(
+                &request_id,
+                client_request_id.as_deref(),
+                "discovery_sequential",
+                prefill_http_parse_ms.unwrap_or(0.0),
+                handoff_prepare_ms,
+                decode_headers_at
+                    .duration_since(decode_dispatch_start)
+                    .as_secs_f64()
+                    * 1e3,
+                decode_headers_at.duration_since(start_time).as_secs_f64() * 1e3,
+                decode_headers_at.duration_since(start_time).as_secs_f64() * 1e3,
+            );
+        }
 
         self.handle_decode_response(
+            &request_id,
             decode_response,
             prefill_response_json.as_ref(),
             path,
@@ -1158,12 +1482,48 @@ impl VllmPDRouter {
     ) -> Result<Response, PDRouterError> {
         debug!("ENTERED process_vllm_two_stage_request method");
         let start_time = Instant::now();
+        let pdquant_timing_enabled = Self::pdquant_timing_enabled();
         debug!(
             "Prefill worker: {}, Decode worker: {}, Path: {}",
             prefill_worker.url(),
             decode_worker.url(),
             path
         );
+
+        if matches!(self.kv_connector, KvConnector::PdQuant) {
+            let prefill_zmq_addr =
+                self.get_zmq_address(prefill_worker.base_url(), ServiceType::Prefill);
+            let decode_zmq_addr =
+                self.get_zmq_address(decode_worker.base_url(), ServiceType::Decode);
+            let prefill_http = prefill_worker
+                .base_url()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .to_string();
+            let decode_http = decode_worker
+                .base_url()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .to_string();
+            prefill_worker.increment_load();
+            decode_worker.increment_load();
+            let result = self
+                .process_pdquant_concurrent_request(
+                    original_request,
+                    &prefill_http,
+                    &prefill_zmq_addr,
+                    &decode_http,
+                    &decode_zmq_addr,
+                    prefill_worker.dp_rank().map(|rank| rank as usize),
+                    decode_worker.dp_rank().map(|rank| rank as usize),
+                    path,
+                    headers,
+                )
+                .await;
+            prefill_worker.decrement_load();
+            decode_worker.decrement_load();
+            return result.map_err(|message| PDRouterError::NetworkError { message });
+        }
 
         // Increment prefill load at the start of the prefill phase
         prefill_worker.increment_load();
@@ -1240,14 +1600,14 @@ impl VllmPDRouter {
             .header("X-Request-Id", &request_id);
 
         if let Some(ref crid) = client_request_id {
-            prefill_request_builder =
-                prefill_request_builder.header("X-Client-Request-Id", crid);
+            prefill_request_builder = prefill_request_builder.header("X-Client-Request-Id", crid);
         }
 
         // Add X-data-parallel-rank header using shared utilities
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
+        let prefill_http_start = pdquant_timing_enabled.then(Instant::now);
         let prefill_response = match otel_http::send_client_request(
             prefill_request_builder.json(&prefill_request),
             headers,
@@ -1324,6 +1684,13 @@ impl VllmPDRouter {
                 });
             }
         };
+        let prefill_complete_at = pdquant_timing_enabled.then(Instant::now);
+        let prefill_http_parse_ms = prefill_http_start
+            .as_ref()
+            .zip(prefill_complete_at.as_ref())
+            .map(|(started, completed)| {
+                completed.duration_since(started.clone()).as_secs_f64() * 1e3
+            });
 
         // Extract kv_transfer_params from prefill response if present
         let kv_transfer_params = prefill_response_json.get("kv_transfer_params").cloned();
@@ -1426,14 +1793,23 @@ impl VllmPDRouter {
             .header("X-Request-Id", &request_id);
 
         if let Some(ref crid) = client_request_id {
-            decode_request_builder =
-                decode_request_builder.header("X-Client-Request-Id", crid);
+            decode_request_builder = decode_request_builder.header("X-Client-Request-Id", crid);
         }
 
         // Add X-data-parallel-rank header using shared utilities
         decode_request_builder =
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
 
+        let decode_dispatch_start = pdquant_timing_enabled.then(Instant::now);
+        let handoff_prepare_ms = prefill_complete_at
+            .as_ref()
+            .zip(decode_dispatch_start.as_ref())
+            .map(|(prefill_completed, decode_started)| {
+                decode_started
+                    .duration_since(prefill_completed.clone())
+                    .as_secs_f64()
+                    * 1e3
+            });
         let decode_response = match otel_http::send_client_request(
             decode_request_builder.json(&decode_request),
             headers,
@@ -1460,6 +1836,22 @@ impl VllmPDRouter {
                 });
             }
         };
+        if let Some(decode_dispatch_start) = decode_dispatch_start {
+            let decode_headers_at = Instant::now();
+            Self::emit_router_timing(
+                &request_id,
+                client_request_id.as_deref(),
+                "direct_sequential",
+                prefill_http_parse_ms.unwrap_or(0.0),
+                handoff_prepare_ms.unwrap_or(0.0),
+                decode_headers_at
+                    .duration_since(decode_dispatch_start)
+                    .as_secs_f64()
+                    * 1e3,
+                decode_headers_at.duration_since(start_time).as_secs_f64() * 1e3,
+                decode_headers_at.duration_since(start_time).as_secs_f64() * 1e3,
+            );
+        }
 
         // Stop profiling on decode server after response received
         self.stop_profiling(&decode_base_url).await;
@@ -2381,6 +2773,63 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn test_pdquant_request_id_correlation() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "user-smoke-42".parse().unwrap());
+        assert_eq!(
+            VllmPDRouter::extract_client_request_id(Some(&headers)).as_deref(),
+            Some("user-smoke-42")
+        );
+
+        let uuid = "0123456789abcdef0123456789abcdef";
+        let request_id = format!("___prefill_addr_prefill:1___decode_addr_decode:2_{}", uuid);
+        assert_eq!(VllmPDRouter::router_client_request_id(&request_id), uuid);
+    }
+
+    #[test]
+    fn test_pdquant_router_phase_record() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        let request_id = format!("___prefill_addr_p___decode_addr_d_{}", uuid);
+        let record = VllmPDRouter::build_router_timing_record(
+            &request_id,
+            Some("user-smoke-42"),
+            "direct_sequential",
+            4.0,
+            2.0,
+            6.0,
+            12.0,
+            12.0,
+        );
+
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["request_id"], request_id);
+        assert_eq!(record["client_request_id"], uuid);
+        assert_eq!(record["user_request_id"], "user-smoke-42");
+        assert_eq!(record["prefill_http_parse_ms"], 4.0);
+        assert_eq!(record["handoff_prepare_ms"], 2.0);
+        assert_eq!(record["decode_to_headers_ms"], 6.0);
+        assert_eq!(record["router_to_decode_headers_ms"], 12.0);
+        assert_eq!(record["router_response_ready_ms"], 12.0);
+
+        let concurrent = VllmPDRouter::build_router_timing_record(
+            &request_id,
+            Some("user-smoke-42"),
+            "pdquant_concurrent",
+            10.0,
+            0.0,
+            8.0,
+            8.0,
+            10.0,
+        );
+        assert_eq!(concurrent["router_path"], "pdquant_concurrent");
+        assert_eq!(concurrent["prefill_http_parse_ms"], 10.0);
+        assert_eq!(concurrent["handoff_prepare_ms"], 0.0);
+        assert_eq!(concurrent["decode_to_headers_ms"], 8.0);
+        assert_eq!(concurrent["router_to_decode_headers_ms"], 8.0);
+        assert_eq!(concurrent["router_response_ready_ms"], 10.0);
+    }
+
     // --- OpenAI-style endpoint tests (chat/completions, completions) ---
 
     #[test]
@@ -2560,6 +3009,14 @@ mod tests {
         // Verify the KvConnector::Nixl variant exists and is the default.
         let connector = KvConnector::default();
         assert_eq!(connector, KvConnector::Nixl);
+    }
+
+    #[test]
+    fn test_pdquant_connector_is_explicit_and_nixl_remains_default() {
+        use crate::config::KvConnector;
+
+        assert_eq!(format!("{:?}", KvConnector::PdQuant), "PdQuant");
+        assert_eq!(KvConnector::default(), KvConnector::Nixl);
     }
 
     // --- MoRI-IO WRITE mode parameter tests ---
