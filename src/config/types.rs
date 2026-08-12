@@ -113,6 +113,10 @@ pub enum KvConnector {
     #[serde(rename = "nixl")]
     #[value(name = "nixl")]
     Nixl,
+    /// PdQuant push transfer with router-coordinated concurrent dispatch
+    #[serde(rename = "pdquant")]
+    #[value(name = "pdquant")]
+    PdQuant,
     /// Mooncake push-based KV transfer
     #[serde(rename = "mooncake")]
     #[value(name = "mooncake")]

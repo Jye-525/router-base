@@ -322,9 +322,10 @@ class RouterArgs:
             f"--{prefix}kv-connector",
             type=str,
             default=RouterArgs.kv_connector,
-            choices=["nixl", "mooncake", "moriio"],
+            choices=["nixl", "pdquant", "mooncake", "moriio"],
             help="KV connector type for PD disaggregation. 'nixl' (default) uses NIXL's "
-            "pull-based KV transfer; 'mooncake' uses Mooncake's push-based protocol "
+            "pull-based KV transfer; 'pdquant' uses bounded PdQuant dispatch; "
+            "'mooncake' uses Mooncake's push-based protocol "
             "(queries each prefill node's bootstrap server for engine_id per DP rank); "
             "'moriio' uses the MoRI-IO connector (either READ or WRITE modes).",
         )
