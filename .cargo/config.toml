@@ -2,6 +2,14 @@
 rustflags = []
 incremental = true
 
+[env]
+# zeromq-src 0.2.6 generates an empty platform.hpp on Linux and therefore
+# misses libzmq's aligned-allocation configuration.  GCC may still emit AVX
+# aligned stores for yqueue chunks, so malloc's weaker alignment can cause a
+# SIGSEGV while a socket is being bound.  Enable libzmq's own 64-byte aligned
+# allocation path for the Linux target used by the router wheel.
+CXXFLAGS_x86_64_unknown_linux_gnu = { value = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64", force = true }
+
 [target.aarch64-apple-darwin]
 rustflags = [
     "-C", "link-arg=-undefined",

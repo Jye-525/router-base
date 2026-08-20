@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
 
 /// Default ping timeout in seconds
@@ -163,7 +163,7 @@ impl ServiceRegistry {
         );
 
         let (shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
-        self.shutdown_tx = Some(shutdown_tx);
+        let (startup_tx, startup_rx) = oneshot::channel();
 
         let prefill_instances = Arc::clone(&self.prefill_instances);
         let decode_instances = Arc::clone(&self.decode_instances);
@@ -171,19 +171,33 @@ impl ServiceRegistry {
         let bind_addr = bind_address.to_string();
 
         tokio::spawn(async move {
-            // Initialize ZMQ context and socket
-            let context = zmq::Context::new();
-            let router_socket = context.socket(zmq::ROUTER).unwrap();
+            let endpoint = format!("tcp://{}", bind_addr);
+            let startup_result = (|| {
+                // Keep the context alive for as long as the socket is in use.
+                let context = zmq::Context::new();
+                let socket = context
+                    .socket(zmq::ROUTER)
+                    .map_err(|error| format!("Failed to create ZMQ discovery socket: {}", error))?;
+                socket.bind(&endpoint).map_err(|error| {
+                    format!("Failed to bind ZMQ socket to {}: {}", endpoint, error)
+                })?;
+                socket.set_rcvtimeo(1000).map_err(|error| {
+                    format!("Failed to configure ZMQ socket at {}: {}", endpoint, error)
+                })?;
+                Ok::<_, String>((context, socket))
+            })();
 
-            if let Err(e) = router_socket.bind(&format!("tcp://{}", bind_addr)) {
-                warn!("Failed to bind ZMQ socket to {}: {}", bind_addr, e);
-                return;
-            }
+            let (_context, router_socket) = match startup_result {
+                Ok(socket_state) => socket_state,
+                Err(error) => {
+                    warn!("{}", error);
+                    let _ = startup_tx.send(Err(error));
+                    return;
+                }
+            };
 
-            info!("ZMQ service discovery bound to tcp://{}", bind_addr);
-
-            // Set non-blocking mode for graceful shutdown
-            router_socket.set_rcvtimeo(1000).unwrap(); // 1 second timeout
+            info!("ZMQ service discovery bound to {}", endpoint);
+            let _ = startup_tx.send(Ok(()));
 
             loop {
                 // Check for shutdown signal
@@ -225,7 +239,17 @@ impl ServiceRegistry {
             }
         });
 
-        Ok(())
+        match startup_rx.await {
+            Ok(Ok(())) => {
+                self.shutdown_tx = Some(shutdown_tx);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(format!(
+                "ZMQ service discovery at {} exited before reporting readiness",
+                bind_address
+            )),
+        }
     }
 
     /// Handle incoming service registration message
