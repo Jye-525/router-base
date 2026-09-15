@@ -1016,6 +1016,11 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         crate::otel_trace::is_otel_enabled(),
     );
 
+    let app = if crate::pd_trace::enabled() {
+        app.layer(axum::middleware::from_fn(crate::pd_trace::middleware))
+    } else {
+        app
+    };
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr).await?;
     info!("Starting server on {}", addr);
@@ -1024,6 +1029,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
+    crate::pd_trace::shutdown();
     Ok(())
 }
 

@@ -16,11 +16,22 @@ pub struct ClientRequestOptions<'a> {
 pub struct PreparedClientRequest {
     request: reqwest::RequestBuilder,
     span: Span,
+    pd_trace: Option<crate::pd_trace::Outbound>,
 }
 
 impl PreparedClientRequest {
     pub async fn send(self) -> Result<reqwest::Response, reqwest::Error> {
-        let Self { request, span } = self;
+        let Self {
+            mut request,
+            span,
+            pd_trace,
+        } = self;
+        let dispatch = pd_trace
+            .as_ref()
+            .and_then(|trace| crate::pd_trace::emit("router_dispatch", trace.fields.clone()));
+        if let Some(ref id) = dispatch {
+            request = request.header("x-pd-trace-parent-id", id);
+        }
 
         let response = if span.is_none() {
             request.send().await
@@ -28,6 +39,9 @@ impl PreparedClientRequest {
             request.send().instrument(span.clone()).await
         };
 
+        if let Some(trace) = pd_trace {
+            trace.headers(&response, dispatch);
+        }
         match response {
             Ok(response) => {
                 if !span.is_disabled() {
@@ -100,7 +114,12 @@ pub fn prepare_client_request(
         Span::none()
     };
 
-    PreparedClientRequest { request, span }
+    let pd_trace = crate::pd_trace::Outbound::new(&request, options.request_phase);
+    PreparedClientRequest {
+        request,
+        span,
+        pd_trace,
+    }
 }
 
 pub async fn send_client_request(
